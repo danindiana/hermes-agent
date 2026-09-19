@@ -83,6 +83,101 @@ class TestInterruptAutoPause:
         mgr.resume()
         assert mgr.state.status == "active"
 
+    def test_genuine_user_interrupt_still_pauses(self, hermes_home):
+        """Non-regression: a real user-issued turn_exit_reason still auto-pauses exactly as
+        before — the classifier must not change behavior for the case it was already correct."""
+        sid = f"sid-user-interrupt-{uuid.uuid4().hex}"
+        cli, mgr = _make_cli_with_goal(sid)
+        cli._last_turn_interrupted = True
+        cli._last_turn_result = {"interrupted": True, "turn_exit_reason": "interrupted_by_user"}
+        cli.conversation_history = [{"role": "assistant", "content": "partial"}]
+        with patch("hermes_cli.goals.judge_goal") as judge:
+            cli._maybe_continue_goal_after_turn()
+        judge.assert_not_called()
+        assert mgr.state.status == "paused"
+
+
+class TestSystemAbortRetry:
+    """A SYSTEM-issued turn abort (turn-liveness watchdog / session-lease loss / timeout — not
+    the user hitting Ctrl+C) must retry the in-flight prompt instead of pausing, bounded by
+    DEFAULT_MAX_CONSECUTIVE_SYSTEM_ABORTS."""
+
+    def test_system_abort_retries_same_prompt_without_pausing_or_judging(self, hermes_home):
+        sid = f"sid-sysabort-{uuid.uuid4().hex}"
+        cli, mgr = _make_cli_with_goal(sid)
+        cli._last_turn_interrupted = True
+        cli._last_turn_result = {
+            "interrupted": True,
+            "turn_exit_reason": "interrupted_by_system(turn_liveness_watchdog)",
+        }
+        cli._last_goal_prompt_in_flight = "the prompt that was running"
+        cli.conversation_history = [{"role": "assistant", "content": "partial/garbled"}]
+
+        with patch("hermes_cli.goals.judge_goal") as judge:
+            cli._maybe_continue_goal_after_turn()
+
+        judge.assert_not_called()
+        assert mgr.state.status == "active"
+        assert mgr.state.consecutive_system_aborts == 1
+        assert not cli._pending_input.empty()
+        assert cli._pending_input.get_nowait() == "the prompt that was running"
+
+    def test_repeated_system_aborts_cap_out_and_pause(self, hermes_home):
+        sid = f"sid-sysabort-cap-{uuid.uuid4().hex}"
+        cli, mgr = _make_cli_with_goal(sid)
+        cli._last_turn_interrupted = True
+        cli._last_turn_result = {
+            "interrupted": True,
+            "turn_exit_reason": "interrupted_during_api_call(session_lease_lost)",
+        }
+        cli._last_goal_prompt_in_flight = "retry me"
+        cli.conversation_history = [{"role": "assistant", "content": "partial"}]
+
+        from hermes_cli.goals import DEFAULT_MAX_CONSECUTIVE_SYSTEM_ABORTS
+
+        with patch("hermes_cli.goals.judge_goal") as judge:
+            for _ in range(DEFAULT_MAX_CONSECUTIVE_SYSTEM_ABORTS):
+                # Simulate the REPL draining the retried prompt (as the "next turn") before the
+                # hook fires again — otherwise the hook's own real-message-pending guard would
+                # defer every call after the first, since the retried prompt still sits queued.
+                while not cli._pending_input.empty():
+                    cli._pending_input.get_nowait()
+                cli._maybe_continue_goal_after_turn()
+
+        judge.assert_not_called()
+        assert mgr.state.status == "paused"
+        assert mgr.state.consecutive_system_aborts == DEFAULT_MAX_CONSECUTIVE_SYSTEM_ABORTS
+
+    def test_successful_turn_resets_system_abort_counter(self, hermes_home):
+        sid = f"sid-sysabort-reset-{uuid.uuid4().hex}"
+        cli, mgr = _make_cli_with_goal(sid)
+        cli._last_turn_interrupted = True
+        cli._last_turn_result = {
+            "interrupted": True,
+            "turn_exit_reason": "interrupted_by_system(turn_liveness_watchdog)",
+        }
+        cli._last_goal_prompt_in_flight = "retry me"
+        cli.conversation_history = [{"role": "assistant", "content": "partial"}]
+        with patch("hermes_cli.goals.judge_goal"):
+            cli._maybe_continue_goal_after_turn()
+        assert mgr.state.consecutive_system_aborts == 1
+
+        # Simulate the REPL draining the retried prompt (the "next turn") before the hook fires
+        # again — otherwise the still-queued retry prompt would look like a pending real user
+        # message and the hook would defer instead of judging.
+        while not cli._pending_input.empty():
+            cli._pending_input.get_nowait()
+
+        # A clean, non-interrupted turn reaches the judge and must reset the counter.
+        cli._last_turn_interrupted = False
+        cli.conversation_history = [{"role": "assistant", "content": "real progress made"}]
+        with patch(
+            "hermes_cli.goals.judge_goal",
+            return_value=("continue", "keep going", False, None, False),
+        ):
+            cli._maybe_continue_goal_after_turn()
+        assert mgr.state.consecutive_system_aborts == 0
+
 
 
 

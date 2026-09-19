@@ -996,3 +996,17 @@ def test_goal_session_db_is_the_registry_shared_handle(hermes_home):
     finally:
         goals._DB_CACHE.clear()
         registry.release_or_close(db)
+
+
+@pytest.mark.parametrize("turn_exit_reason,expected", [
+    ("interrupted_by_user", (False, None)),
+    ("interrupted_during_api_call", (False, None)),
+    ("interrupted_by_system(turn_liveness_watchdog)", (True, "turn_liveness_watchdog")),
+    ("interrupted_during_api_call(session_lease_lost)", (True, "session_lease_lost")),
+    ("", (False, None)),
+    ("garbage", (False, None)),
+    (None, (False, None)),
+])
+def test_classify_interrupt_reason(turn_exit_reason, expected):
+    from hermes_cli.goals import classify_interrupt_reason
+    assert classify_interrupt_reason(turn_exit_reason) == expected

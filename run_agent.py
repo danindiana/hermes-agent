@@ -185,9 +185,45 @@ def _positive_int(value: Any) -> Optional[int]:
 
 
 def _review_should_defer(agent: Any, task_cfg: Optional[Dict[str, Any]]) -> bool:
-    """True when an automatic background review targets the managed local runtime under ``defer: auto``."""
-    from agent.review_idle_queue import defer_mode, review_targets_managed_local
-    return defer_mode(task_cfg) == "auto" and review_targets_managed_local(agent, task_cfg)
+    """True when an automatic background review targets the managed local runtime under
+    ``defer: auto``, OR — independent of ``defer_mode`` — when a ``/goal`` or ``/loop`` is
+    actively driving this session AND the review would decode on the same local endpoint the
+    live turn itself uses. The second condition covers self-hosted-but-unmanaged local backends
+    (e.g. a plain Ollama daemon — ``review_targets_managed_local`` only recognizes the
+    llama-server Hermes launches and supervises itself, so it reads False for Ollama even though
+    the contention is identical): firing a review immediately there competes for the same GPU the
+    very next goal/loop-continuation turn needs, which is exactly what was observed tripping the
+    turn-liveness watchdog and stalling `/goal` (see ``hermes_cli.goals.classify_interrupt_reason``
+    / ``GoalManager.note_system_abort``)."""
+    from agent.review_idle_queue import (
+        defer_mode, review_shares_endpoint_with_live_turn, review_targets_managed_local,
+    )
+    if defer_mode(task_cfg) == "auto" and review_targets_managed_local(agent, task_cfg):
+        return True
+    return review_shares_endpoint_with_live_turn(agent, task_cfg) and _goal_or_loop_active(agent)
+
+
+def _goal_or_loop_active(agent: Any) -> bool:
+    """Best-effort: is a ``/goal`` or ``/loop`` actively driving this session? Any failure (no
+    session id, DB unavailable) reads False — falls back to today's spawn-immediately default."""
+    session_id = str(getattr(agent, "session_id", None) or "")
+    if not session_id:
+        return False
+    try:
+        from hermes_cli.goals import load_goal
+        state = load_goal(session_id)
+        if state is not None and state.status == "active":
+            return True
+    except Exception:
+        pass
+    try:
+        from hermes_cli.loops import load_loop
+        loop_state = load_loop(session_id)
+        if loop_state is not None and loop_state.status == "active":
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _review_queue_key(agent: Any) -> str:

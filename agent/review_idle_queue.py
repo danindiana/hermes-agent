@@ -58,6 +58,38 @@ def review_targets_managed_local(agent: Any, task_cfg: Optional[Dict[str, Any]])
         return False
 
 
+_LOCAL_HOSTNAMES = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+
+
+def review_shares_endpoint_with_live_turn(agent: Any, task_cfg: Optional[Dict[str, Any]]) -> bool:
+    """True when the review fork would decode on the SAME local endpoint the live turn itself
+    uses. Generalizes ``review_targets_managed_local`` beyond the llama-server Hermes supervises
+    itself: a self-hosted-but-unmanaged backend (e.g. a plain Ollama daemon, the common case
+    outside Hermes's own managed runtime) also contends for the same GPU when a review fork and
+    the live turn hit it concurrently, but ``review_targets_managed_local`` reads False for it
+    (no supervisor state file exists for a backend Hermes didn't launch). By default (no
+    ``auxiliary.background_review.provider/model`` override) the review runtime IS the parent's
+    own runtime (see ``_resolve_review_runtime``'s "same as parent" fallback) — so this reduces to
+    "is the live model itself local" in the common unconfigured case. Any failure reads False
+    (immediate spawn is the safe default, unchanged from today)."""
+    try:
+        from urllib.parse import urlparse
+
+        from agent.background_review import _resolve_review_runtime
+
+        review_base = str(_resolve_review_runtime(agent, task_cfg).get("base_url") or "")
+        live_base = str((agent._current_main_runtime() or {}).get("base_url") or "")
+        if not review_base or not live_base:
+            return False
+        review_netloc = urlparse(review_base).netloc.lower()
+        live_netloc = urlparse(live_base).netloc.lower()
+        if not review_netloc or review_netloc != live_netloc:
+            return False
+        return review_netloc.split(":")[0] in _LOCAL_HOSTNAMES
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @dataclass(slots=True)
 class _PendingReview:
     agent: Any

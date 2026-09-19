@@ -633,8 +633,16 @@ class CLILoopsMixin:
             return
 
         # A user-interrupted wakeup turn pauses the loop (recoverable via /loop resume)
-        # — same contract as the goal loop's Ctrl+C handling.
+        # — same contract as the goal loop's Ctrl+C handling. A SYSTEM-issued abort (watchdog/
+        # lease/timeout, not the user) is not the user asking us to stop: just let this tick go
+        # — /loop's own wakeup-interval mechanism will retry naturally on its next scheduled
+        # fire, so there's no need for the prompt-replay plumbing the /goal loop needs below.
         if getattr(self, "_last_turn_interrupted", False):
+            from hermes_cli.goals import classify_interrupt_reason
+            turn_exit_reason = (getattr(self, "_last_turn_result", None) or {}).get("turn_exit_reason", "")
+            is_system, _issuer = classify_interrupt_reason(turn_exit_reason)
+            if is_system:
+                return
             try:
                 mgr.pause(reason="user-interrupted (Ctrl+C)")
             except Exception:
@@ -678,6 +686,27 @@ class CLILoopsMixin:
         except Exception:
             pass
         if getattr(self, "_last_turn_interrupted", False):
+            from hermes_cli.goals import classify_interrupt_reason
+            turn_exit_reason = (getattr(self, "_last_turn_result", None) or {}).get("turn_exit_reason", "")
+            is_system, issuer = classify_interrupt_reason(turn_exit_reason)
+            if is_system:
+                # A SYSTEM-issued abort (turn-liveness watchdog, session-lease loss, timeout —
+                # NOT the user hitting Ctrl+C): judging the likely-garbled partial output would
+                # burn a turn on noise, and pausing would misattribute a transient system hiccup
+                # (often GPU contention with the background review fork) to user intent. Instead
+                # retry the SAME prompt that was in flight, bounded by consecutive_system_aborts.
+                retry_prompt = getattr(self, "_last_goal_prompt_in_flight", None)
+                decision = mgr.note_system_abort(issuer, retry_prompt)
+                _print_decision_message(decision)
+                if decision.get("should_continue"):
+                    prompt = decision.get("continuation_prompt")
+                    if prompt:
+                        try:
+                            self._pending_input.put(prompt)
+                            self._last_goal_prompt_in_flight = prompt
+                        except Exception as exc:
+                            logging.debug("goal system-abort retry enqueue failed: %s", exc)
+                return
             try:
                 mgr.pause(reason="user-interrupted (Ctrl+C)")
             except Exception as exc:
@@ -708,5 +737,6 @@ class CLILoopsMixin:
             if prompt:
                 try:
                     self._pending_input.put(prompt)
+                    self._last_goal_prompt_in_flight = prompt
                 except Exception as exc:
                     logging.debug("goal continuation enqueue failed: %s", exc)

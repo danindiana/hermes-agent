@@ -2298,6 +2298,7 @@ class CLICommandsMixin:
         """Queue the next turn without mutating cached conversation history."""
         try:
             self._pending_input.put(prompt)
+            self._last_goal_prompt_in_flight = prompt
             return True
         except Exception:
             return False
