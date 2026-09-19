@@ -4054,6 +4054,75 @@ def _interrupt_agent_for_signal(agent, signum) -> None:
         pass  # never block signal handling
 
 
+def _looks_like_goal_command(text) -> bool:
+    """True for `/goal ...` or bare `/goal` — the one slash command single-query mode intercepts."""
+    if not isinstance(text, str):
+        return False
+    parts = text.strip().split(None, 1)
+    return bool(parts) and parts[0].lower() == "/goal"
+
+
+def _run_cli_goal_command_q(cli: "HermesCLI", query: str, *, chat_mode: bool) -> Optional[dict]:
+    """Intercept a `/goal ...` query in `-q`/`-Q` single-query mode and drive it through the real
+    ``GoalManager`` engine (gates, contract, wait-barrier, budget, pause — the same primitive the
+    interactive TUI hook and the gateway use), instead of letting it fall through to
+    ``cli.agent.run_conversation``/``cli.chat`` as a literal chat message — the confirmed no-op bug
+    (session_1789857956: a live `-q "/goal ..."` test produced zero judge log lines).
+
+    Returns ``None`` (caller falls through to its normal turn, unchanged) when ``query`` isn't
+    goal-shaped, or when a Kanban `--goal` card's own loop (``HERMES_KANBAN_GOAL_MODE``) already
+    owns this process — that system is separate, uses a different loop entirely
+    (``run_kanban_goal_loop``, board-tool continuation prompts), and must stay authoritative for
+    its own invocations; the two must never be conflated.
+
+    On success, returns a dict shaped like ``cli.agent.run_conversation``'s result (``final_response``,
+    ``completed``, ``failed``, ``interrupted``) so the caller can drop it straight into its existing
+    turn-report/emitter/exit-code machinery without any other change to that machinery.
+    """
+    if not _looks_like_goal_command(query) or os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1":
+        return None
+    try:
+        from hermes_cli.cli_commands_mixin import _command_arg
+        from hermes_cli.goal_command import dispatch_goal_command
+        from hermes_cli.goals import GoalManager, last_user_message_content, run_cli_goal_loop
+
+        mgr = GoalManager(session_id=cli.session_id or "")
+        result = dispatch_goal_command(
+            mgr, _command_arg(query), authorize_gate=lambda: None,
+            last_user_message=last_user_message_content(cli.conversation_history),
+        )
+        print(result.output)
+        if not result.kickoff or not result.prompt:
+            # Control verb (status/show/pause/resume/clear/wait/gate): no turn to run.
+            return {"final_response": result.output, "completed": True, "failed": result.error}
+
+        history = cli.conversation_history
+
+        def _run_turn(prompt: str):
+            nonlocal history
+            if chat_mode:
+                return {"final_response": cli.chat(prompt) or "", "completed": True}
+            turn = cli.agent.run_conversation(user_message=prompt, conversation_history=history)
+            if isinstance(turn, dict) and turn.get("messages"):
+                history = turn["messages"]
+            return turn
+
+        outcome = run_cli_goal_loop(
+            mgr=mgr, initial_result=result, run_turn=_run_turn, log=lambda m: logger.info("%s", m))
+        if not chat_mode:
+            cli.conversation_history = history
+        _sync_cli_session_id_from_agent(cli)
+        return {
+            "final_response": mgr.status_line(),
+            "completed": outcome.get("outcome") != "stopped",
+            "failed": outcome.get("outcome") == "stopped",
+            "interrupted": outcome.get("outcome") == "paused" and outcome.get("reason") == "interrupted",
+        }
+    except Exception as exc:
+        logger.debug("cli goal command (single-query) failed: %s", exc)
+        return None
+
+
 def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str, run_turn=None, log=None) -> None:
     """Drive a kanban goal_mode worker through ``goals.run_kanban_goal_loop`` after its first turn.
 
@@ -4196,7 +4265,8 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     author_kwargs = {"turn_author": author} if author is not None and _accepts_keyword(cli.agent.run_conversation, "turn_author") else {}
     with bind_quiet_session_key(getattr(cli, "session_id", "") or "default"):
         try:
-            result = cli.agent.run_conversation(
+            goal_result = _run_cli_goal_command_q(cli, effective_query, chat_mode=False)
+            result = goal_result if goal_result is not None else cli.agent.run_conversation(
                 user_message=effective_query, conversation_history=cli.conversation_history, **author_kwargs,
             )
         except KeyboardInterrupt:
@@ -4613,15 +4683,23 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         if _query_label:
             cli.console.print(f"[bold blue]Query:[/] {_query_label}")
         cli._show_security_advisories()
-        response = cli.chat(query, images=single_query_images or None)
-        # Kanban goal_mode on the `-q` path: same judge loop as `-Q`, but each follow-up turn
-        # runs through cli.chat so the worker log keeps its live tool feed (the dispatcher
-        # used to force -Q here, which left goal_mode cards with a blank Worker log).
-        if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1":
-            try:
-                _run_kanban_goal_loop_chat(cli, response or "")
-            except Exception as _goal_exc:
-                logger.debug("kanban goal loop failed: %s", _goal_exc)
+        goal_result = _run_cli_goal_command_q(cli, query, chat_mode=True)
+        if goal_result is not None:
+            # `_run_turn`'s real cli.chat() calls already updated cli._last_turn_result/history
+            # as a side effect on each loop iteration; set it explicitly too so a control-verb
+            # query (e.g. `/goal status`, no loop iteration at all) still gets a valid completed
+            # result instead of the stale/None value from before this call.
+            cli._last_turn_result = goal_result
+        else:
+            response = cli.chat(query, images=single_query_images or None)
+            # Kanban goal_mode on the `-q` path: same judge loop as `-Q`, but each follow-up turn
+            # runs through cli.chat so the worker log keeps its live tool feed (the dispatcher
+            # used to force -Q here, which left goal_mode cards with a blank Worker log).
+            if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1":
+                try:
+                    _run_kanban_goal_loop_chat(cli, response or "")
+                except Exception as _goal_exc:
+                    logger.debug("kanban goal loop failed: %s", _goal_exc)
         cli._print_exit_summary(clear_screen=False)
         # Same exit contract as `-Q`: scripts and the Kanban dispatcher read the outcome from
         # the exit code. This path used to fall through to an implicit 0 for every outcome.

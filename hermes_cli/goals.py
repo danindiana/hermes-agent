@@ -43,6 +43,12 @@ DEFAULT_MAX_CONSECUTIVE_PARSE_FAILURES = 3
 # Consecutive transport failures (401, timeout, DNS) before auto-pause: a broken API key returns
 # 401 every call and must not spend every turn on an unreachable judge.
 DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES = 5
+# Consecutive SYSTEM-issued turn aborts (turn-liveness watchdog, session-lease loss, timeout — NOT
+# a user Ctrl+C) before the loop gives up retrying and falls back to a recoverable auto-pause. A
+# system abort silently retries the same in-flight prompt instead of pausing (the old
+# undifferentiated behavior misattributed these to the user and stalled the loop needlessly), but
+# a persistently-thrashing watchdog (e.g. sustained GPU contention) still needs a safety valve.
+DEFAULT_MAX_CONSECUTIVE_SYSTEM_ABORTS = 3
 
 # Quality gates: deterministic shell commands that must pass before the judge may declare DONE. A
 # failed gate short-circuits the judge — its output IS the continuation prompt, so the agent works
@@ -408,6 +414,9 @@ class GoalState:
     # Tracked separately from parse failures: a broken API key returns 401 every call and must
     # auto-pause instead of burning the budget on an unreachable judge.
     consecutive_transport_failures: int = 0   # judge API/transport errors in a row
+    # Consecutive SYSTEM-issued turn aborts in a row (watchdog/lease/timeout — see
+    # classify_interrupt_reason); resets on any turn that reaches the judge with real output.
+    consecutive_system_aborts: int = 0
     # User-added criteria (/subgoal). Both the judge and continuation prompts include them.
     subgoals: List[str] = field(default_factory=list)
     # Wait barrier (judge ``wait`` verdict or ``/goal wait``): parks the loop instead of re-poking the
@@ -435,7 +444,7 @@ class GoalState:
     def from_json(cls, raw: str) -> "GoalState":
         data = json.loads(raw)
         raw_subgoals = data.get("subgoals") or []
-        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
+        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "consecutive_system_aborts", "waiting_on_delegations")}
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
         return cls(
             goal=data.get("goal", ""),
@@ -1049,6 +1058,33 @@ def draft_contract(objective: str, *, timeout: Optional[float] = None) -> Option
     return None if contract.is_empty() else contract
 
 
+_SYSTEM_INTERRUPT_RE = re.compile(r"^interrupted_(?:by_system|during_api_call)\((.+)\)$")
+
+
+def classify_interrupt_reason(turn_exit_reason: str) -> Tuple[bool, Optional[str]]:
+    """(is_system_issued, issuer_slug) from a ``turn.result["turn_exit_reason"]`` string.
+
+    User-issued: ``"interrupted_by_user"``, or plain ``"interrupted_during_api_call"`` with no
+    parenthetical issuer (``interrupt_issuer()`` returned ``None`` for it, meaning a genuine
+    user-requested stop). System-issued: ``"interrupted_by_system(<issuer>)"`` or
+    ``"interrupted_during_api_call(<issuer>)"`` — ``<issuer>`` is a slug like
+    ``turn_liveness_watchdog`` or ``session_lease_lost`` from ``agent.interrupt_control.
+    interrupt_issuer()``. Anything else (empty string, unrecognized shape) is deliberately
+    classified as user-issued — the safe default that keeps the existing auto-pause behavior
+    rather than silently retrying on a shape we don't recognize.
+
+    Implemented as a string match, not by importing ``interrupt_issuer``/``USER_INTERRUPT_REASONS``
+    directly: by the time a post-turn hook runs, ``agent.clear_interrupt()`` has already fired and
+    the live interrupt-reason state is gone — ``turn_exit_reason`` (already frozen onto the turn
+    result before hooks run) is the only reliable record left.
+    """
+    reason = (turn_exit_reason or "").strip()
+    m = _SYSTEM_INTERRUPT_RE.match(reason)
+    if m:
+        return True, m.group(1)
+    return False, None
+
+
 # ── GoalManager — the orchestration surface CLI + gateway talk to ──────
 
 def _decision(status, should_continue: bool, prompt: Optional[str], verdict: str, reason: str, message: str) -> Dict[str, Any]:
@@ -1439,6 +1475,32 @@ class GoalManager:
             tgt = f"{wait_directive['seconds']}s"
         return _decision("active", False, None, "wait", reason, f"⏳ Goal parked (judge) — waiting on {tgt}: {reason}")
 
+    def note_system_abort(self, issuer: str, retry_prompt: Optional[str]) -> Dict[str, Any]:
+        """A turn aborted for a SYSTEM reason (watchdog/lease/timeout), not a user Ctrl+C.
+
+        Judging the likely-garbled partial output would burn a turn on noise, so instead retry
+        the SAME prompt that was in flight — bounded by ``consecutive_system_aborts`` so a
+        persistently-thrashing watchdog (e.g. sustained GPU contention) still has a safety valve
+        identical in spirit to the parse/transport-failure auto-pause above."""
+        state = self._state
+        if state is None or state.status != "active":
+            return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
+        state.consecutive_system_aborts += 1
+        if state.consecutive_system_aborts >= DEFAULT_MAX_CONSECUTIVE_SYSTEM_ABORTS:
+            return self._pause_decision(
+                f"turn aborted by {issuer} {state.consecutive_system_aborts} times in a row",
+                "continue", f"system interrupt ({issuer})",
+                f"⏸ Goal paused — the turn was cancelled by {issuer} "
+                f"{state.consecutive_system_aborts} times in a row (likely resource contention). "
+                "Use /goal resume to retry, or /goal clear to stop.",
+            )
+        self._save()
+        return _decision(
+            "active", True, retry_prompt, "continue", f"system interrupt ({issuer}); retrying",
+            f"↻ Turn cancelled by {issuer} — retrying the same step "
+            f"({state.consecutive_system_aborts}/{DEFAULT_MAX_CONSECUTIVE_SYSTEM_ABORTS}).",
+        )
+
     def _budget_pause(self, state: GoalState, verdict: str, reason: str, note: str = "") -> Dict[str, Any]:
         return self._pause_decision(
             f"turn budget exhausted ({state.turns_used}/{state.max_turns})", verdict, reason,
@@ -1484,6 +1546,9 @@ class GoalManager:
         # separately because persistent API errors (401, DNS) mean a broken config.
         state.consecutive_parse_failures = state.consecutive_parse_failures + 1 if parse_failed else 0
         state.consecutive_transport_failures = state.consecutive_transport_failures + 1 if transport_failed else 0
+        # Reaching the judge at all means the turn produced real output — any prior run of
+        # system-issued turn aborts is over.
+        state.consecutive_system_aborts = 0
 
         if verdict == "wait" and wait_directive:
             parked = self._apply_wait_directive(wait_directive, reason, active_delegations=active_delegations)
@@ -1705,6 +1770,87 @@ def run_kanban_goal_loop(
         turns_used += 1
 
 
+def run_cli_goal_loop(
+    *,
+    mgr: "GoalManager",
+    initial_result: "GoalCommandResult",
+    run_turn,
+    response_of=lambda r: (r or {}).get("final_response", "") if isinstance(r, dict) else str(r or ""),
+    log=None,
+) -> Dict[str, Any]:
+    """Drive a ``/goal <text>`` command through completion in a one-shot (``-q``) process.
+
+    Only meaningful when ``initial_result.kickoff`` is True (a NEW goal was just set via
+    ``dispatch_goal_command`` — control verbs like status/pause return no prompt to drive and the
+    caller should not invoke this). Unlike ``run_kanban_goal_loop`` (which bypasses GoalManager/
+    GoalState entirely and is Kanban-board-specific), this reuses the SAME full-featured engine
+    (``GoalManager.evaluate_after_turn`` / ``next_continuation_prompt``) the interactive TUI hook
+    and the messaging gateway use — gates, contract, wait-barrier, budget and pause semantics all
+    apply identically. The loop shape (synchronous ``while True``, an injected ``run_turn``
+    callable) mirrors ``run_kanban_goal_loop`` since both must drive a self-contained loop inside
+    one process that exits when done, unlike the TUI hook (one call per REPL iteration) or the
+    gateway hook (enqueues onto an async FIFO a long-lived event loop drains later).
+    """
+
+    def _log(msg: str) -> None:
+        if log is not None:
+            try:
+                log(msg)
+            except Exception:
+                pass
+
+    prompt = initial_result.prompt
+    if not prompt:
+        return {"outcome": "no_kickoff", "turns_used": 0}
+
+    while True:
+        try:
+            last_result = run_turn(prompt)
+        except Exception as exc:
+            _log(f"cli goal loop: run_turn failed ({exc}); stopping")
+            return {
+                "outcome": "stopped", "reason": f"run_turn error: {type(exc).__name__}",
+                "turns_used": mgr.state.turns_used if mgr.state else 0,
+            }
+
+        interrupted = bool(isinstance(last_result, dict) and last_result.get("interrupted"))
+        if interrupted:
+            # Same contract as the interactive Ctrl+C path: pause, don't judge partial output.
+            # (A one-shot process has no way to distinguish a real Ctrl+C from a system-issued
+            # abort here since it's about to exit either way — bug 2's retry logic is specific
+            # to the interactive loop, which can actually retry across turns.)
+            try:
+                mgr.pause(reason="user-interrupted (Ctrl+C)")
+            except Exception as exc:
+                _log(f"cli goal loop: pause-on-interrupt failed ({exc})")
+            _log("cli goal loop: turn interrupted; goal paused")
+            return {"outcome": "paused", "reason": "interrupted", "turns_used": mgr.state.turns_used if mgr.state else 0}
+
+        last_response = response_of(last_result)
+        if not last_response.strip():
+            # Mirror the interactive empty-response guard (don't judge, don't spin) — but a
+            # one-shot process can't "wait for the next real user message" like the REPL does,
+            # so stop here instead of looping forever on an empty response.
+            _log("cli goal loop: empty response; stopping without judging")
+            return {"outcome": "stopped", "reason": "empty response", "turns_used": mgr.state.turns_used if mgr.state else 0}
+
+        decision = mgr.evaluate_after_turn(last_response, user_initiated=True)
+        _log(f"cli goal loop: status={decision.get('status')} verdict={decision.get('verdict')} "
+             f"reason={_truncate(decision.get('reason') or '', 120)}")
+
+        if not decision.get("should_continue"):
+            # done / paused / blocked / budget-exhausted / waiting — all terminal for this process;
+            # persisted GoalState lets a later interactive session or -q call pick it back up.
+            return {
+                "outcome": decision.get("status"), "reason": decision.get("reason"),
+                "turns_used": mgr.state.turns_used if mgr.state else 0,
+            }
+
+        prompt = decision.get("continuation_prompt")
+        if not prompt:
+            return {"outcome": "stopped", "reason": "no continuation prompt", "turns_used": mgr.state.turns_used if mgr.state else 0}
+
+
 __all__ = [
     "GoalState", "GoalContract", "GoalGate", "GoalManager", "parse_contract", "draft_contract", "run_gate",
     "CONTINUATION_PROMPT_TEMPLATE", "CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE",
@@ -1712,5 +1858,6 @@ __all__ = [
     "JUDGE_USER_PROMPT_WITH_SUBGOALS_TEMPLATE", "JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE",
     "DRAFT_CONTRACT_SYSTEM_PROMPT", "KANBAN_GOAL_CONTINUATION_TEMPLATE", "KANBAN_GOAL_FINALIZE_TEMPLATE",
     "DEFAULT_MAX_TURNS", "load_goal", "save_goal", "clear_goal", "migrate_goal_to_session", "judge_goal",
-    "run_kanban_goal_loop",
+    "run_kanban_goal_loop", "run_cli_goal_loop", "classify_interrupt_reason",
+    "DEFAULT_MAX_CONSECUTIVE_SYSTEM_ABORTS",
 ]
