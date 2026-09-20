@@ -20941,6 +20941,89 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
 # Main Entry Point
 # ============================================================================
 
+def _looks_like_goal_command(text) -> bool:
+    """True for `/goal ...` or bare `/goal` — the one slash command single-query mode intercepts."""
+    if not isinstance(text, str):
+        return False
+    parts = text.strip().split(None, 1)
+    return bool(parts) and parts[0].lower() == "/goal"
+
+
+def _run_cli_goal_command_q(cli: "HermesCLI", query: str, *, chat_mode: bool):
+    """Intercept a `/goal <text>` query in `-q`/`-Q` single-query mode and drive it through the
+    real ``GoalManager`` engine, instead of letting it fall through to
+    ``cli.agent.run_conversation``/``cli.chat`` as a literal chat message — the confirmed no-op
+    bug (ported from a newer Hermes Agent build after the same bug was found and fixed there).
+
+    This older build has no ``GoalCommandResult``/``dispatch_goal_command`` shared-dispatch
+    module (that's a newer refactor) — so, deliberately narrower than the newer fix, this only
+    handles the actual no-op case: setting a NEW goal (``/goal <free-form text>``). A query that
+    looks like a control verb (status/pause/resume/clear/wait/gate/draft/show) returns None here
+    and falls through to the normal turn, same as before this patch — those are lower-priority,
+    rarer in single-query automation than "set a goal and let it run to completion".
+
+    Returns None (caller falls through to its normal turn, unchanged) when `query` isn't a
+    goal-setting command, or when HERMES_KANBAN_GOAL_MODE=1 (Kanban --goal cards keep their own,
+    separate loop). On success, returns a dict shaped like ``cli.agent.run_conversation``'s
+    result (``final_response``, ``completed``, ``failed``, ``interrupted``).
+    """
+    if not _looks_like_goal_command(query) or os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1":
+        return None
+    try:
+        parts = query.strip().split(None, 1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        lower = arg.lower()
+        _control_verbs = (
+            "status", "show", "pause", "resume", "clear", "stop", "done",
+            "unwait", "draft",
+        )
+        if not arg or lower in _control_verbs or lower.startswith("draft") \
+                or lower == "wait" or lower.startswith("wait ") \
+                or lower == "gate" or lower.startswith("gate "):
+            return None  # not the "set a new goal" case this patch handles
+
+        from hermes_cli.goals import GoalManager, parse_contract, run_cli_goal_loop
+
+        mgr = cli._get_goal_manager()
+        if mgr is None:
+            return None
+        headline, contract = parse_contract(arg)
+        goal_text = headline or arg
+        try:
+            state = mgr.set(goal_text, contract=contract if not contract.is_empty() else None)
+        except ValueError:
+            return None
+        print(f"Goal set ({state.max_turns}-turn budget): {state.goal}")
+
+        history_holder = {"history": cli.conversation_history}
+
+        def _run_turn(prompt: str):
+            if chat_mode:
+                return {"final_response": cli.chat(prompt) or "", "completed": True}
+            turn = cli.agent.run_conversation(
+                user_message=prompt, conversation_history=history_holder["history"])
+            if isinstance(turn, dict) and turn.get("messages"):
+                history_holder["history"] = turn["messages"]
+            return turn
+
+        outcome = run_cli_goal_loop(
+            mgr=mgr, initial_prompt=state.goal, run_turn=_run_turn,
+            log=lambda m: logger.info("%s", m))
+        if not chat_mode:
+            cli.conversation_history = history_holder["history"]
+        if getattr(cli.agent, "session_id", None) and cli.agent.session_id != cli.session_id:
+            cli.session_id = cli.agent.session_id
+        return {
+            "final_response": mgr.status_line(),
+            "completed": outcome.get("outcome") != "stopped",
+            "failed": outcome.get("outcome") == "stopped",
+            "interrupted": outcome.get("outcome") == "paused" and outcome.get("reason") == "interrupted",
+        }
+    except Exception as exc:
+        logger.debug("cli goal command (single-query) failed: %s", exc)
+        return None
+
+
 def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
     """Drive a kanban goal_mode worker through the Ralph-style goal loop.
 
@@ -21552,7 +21635,8 @@ def main(
                         # from display.tool_progress at construction).
                         cli.agent.tool_progress_mode = "off"
                         try:
-                            result = cli.agent.run_conversation(
+                            goal_result = _run_cli_goal_command_q(cli, effective_query, chat_mode=False)
+                            result = goal_result if goal_result is not None else cli.agent.run_conversation(
                                 user_message=effective_query,
                                 conversation_history=cli.conversation_history,
                             )
@@ -21649,7 +21733,11 @@ def main(
                 # Surface security advisories before the agent runs — short
                 # banner, doesn't depend on the welcome banner being shown.
                 cli._show_security_advisories()
-                cli.chat(query, images=single_query_images or None)
+                goal_result = _run_cli_goal_command_q(cli, query, chat_mode=True)
+                if goal_result is not None:
+                    cli._last_turn_result = goal_result
+                else:
+                    cli.chat(query, images=single_query_images or None)
                 cli._print_exit_summary(clear_screen=False)
         finally:
             _finalize_single_query(cli)

@@ -2298,6 +2298,80 @@ def run_kanban_goal_loop(
         turns_used += 1
 
 
+def run_cli_goal_loop(
+    *,
+    mgr: "GoalManager",
+    initial_prompt: str,
+    run_turn,
+    response_of=lambda r: (r or {}).get("final_response", "") if isinstance(r, dict) else str(r or ""),
+    log=None,
+) -> Dict[str, Any]:
+    """Drive a ``/goal <text>`` command through completion in a one-shot (``-q``) process.
+
+    Ported from a newer Hermes Agent build's ``run_cli_goal_loop`` to this older version, which
+    lacks the ``GoalCommandResult``/``dispatch_goal_command`` shared-dispatch abstraction — the
+    caller is expected to have already called ``mgr.set(...)`` and pass the resulting kickoff
+    prompt directly (this version's own ``_handle_goal_command`` queues ``state.goal`` itself as
+    the kickoff, so that's what ``initial_prompt`` should be).
+
+    Unlike ``run_kanban_goal_loop`` (which bypasses ``GoalManager``/``GoalState`` entirely and is
+    Kanban-board-specific), this reuses the SAME engine (``GoalManager.evaluate_after_turn`` /
+    ``next_continuation_prompt``) the interactive TUI hook uses — gates, contract, wait-barrier,
+    budget and pause semantics all apply identically. The loop shape (synchronous ``while True``,
+    an injected ``run_turn`` callable) mirrors ``run_kanban_goal_loop`` since both must drive a
+    self-contained loop inside one process that exits when done.
+    """
+
+    def _log(msg: str) -> None:
+        if log is not None:
+            try:
+                log(msg)
+            except Exception:
+                pass
+
+    prompt = initial_prompt
+    if not prompt:
+        return {"outcome": "no_kickoff", "turns_used": 0}
+
+    while True:
+        try:
+            last_result = run_turn(prompt)
+        except Exception as exc:
+            _log(f"cli goal loop: run_turn failed ({exc}); stopping")
+            return {
+                "outcome": "stopped", "reason": f"run_turn error: {type(exc).__name__}",
+                "turns_used": mgr.state.turns_used if mgr.state else 0,
+            }
+
+        interrupted = bool(isinstance(last_result, dict) and last_result.get("interrupted"))
+        if interrupted:
+            try:
+                mgr.pause(reason="user-interrupted (Ctrl+C)")
+            except Exception as exc:
+                _log(f"cli goal loop: pause-on-interrupt failed ({exc})")
+            _log("cli goal loop: turn interrupted; goal paused")
+            return {"outcome": "paused", "reason": "interrupted", "turns_used": mgr.state.turns_used if mgr.state else 0}
+
+        last_response = response_of(last_result)
+        if not last_response.strip():
+            _log("cli goal loop: empty response; stopping without judging")
+            return {"outcome": "stopped", "reason": "empty response", "turns_used": mgr.state.turns_used if mgr.state else 0}
+
+        decision = mgr.evaluate_after_turn(last_response)
+        _log(f"cli goal loop: status={decision.get('status')} verdict={decision.get('verdict')} "
+             f"reason={str(decision.get('reason') or '')[:120]}")
+
+        if not decision.get("should_continue"):
+            return {
+                "outcome": decision.get("status"), "reason": decision.get("reason"),
+                "turns_used": mgr.state.turns_used if mgr.state else 0,
+            }
+
+        prompt = decision.get("continuation_prompt")
+        if not prompt:
+            return {"outcome": "stopped", "reason": "no continuation prompt", "turns_used": mgr.state.turns_used if mgr.state else 0}
+
+
 __all__ = [
     "GoalState",
     "GoalContract",
@@ -2323,4 +2397,5 @@ __all__ = [
     "migrate_goal_to_session",
     "judge_goal",
     "run_kanban_goal_loop",
+    "run_cli_goal_loop",
 ]
